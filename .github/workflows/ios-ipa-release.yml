@@ -124,6 +124,8 @@ jobs:
           This is an **unsigned iOS IPA** built without an Apple Developer account.
 
           iOS will not install it directly. To install on a device, re-sign it with an Apple development/distribution certificate and provisioning profile. This build is not suitable for App Store or TestFlight submission.
+
+          Use AltStore, SideStore, or LiveContainer to use.
           EOF
           if [[ "$IOS_VERSION" == "1.2i" ]]; then
             cat >> "$NOTES" <<'EOF'
