@@ -28,10 +28,24 @@ enum BluetoothProbeResult {
             return L10n.string("A SonixLink BLE service was found, but the GATT probe could not complete.")
         }
     }
+
+    var rfcommCompatibilityMessage: String {
+        switch self {
+        case .permissionDenied, .poweredOff, .unsupported, .notReady:
+            return message
+        case .noServiceFound:
+            return L10n.string("Bluetooth access was granted and a BLE scan completed, but no SonixLink GATT service was found. This is expected because the player exposes Classic RFCOMM only. iOS cannot open arbitrary RFCOMM sockets through public APIs, so no RFCOMM connection was made. Location permission is not required for this check.")
+        case .serviceFound(let characteristics):
+            return L10n.format("Found a BLE GATT service with %d characteristic(s), but this is not an RFCOMM connection and GATT data transport is not implemented. iOS cannot open the player's RFCOMM socket through public APIs.", characteristics)
+        case .connectionFailed:
+            return L10n.string("A BLE service was found, but the compatibility probe could not complete. iOS cannot open the player's RFCOMM socket through public APIs.")
+        }
+    }
 }
 
-/// Diagnostic-only BLE probe. The player currently advertises an RFCOMM
-/// service, not this GATT service, and the app has no GATT data protocol yet.
+/// Best-effort iOS Bluetooth compatibility probe. The RFCOMM button also uses
+/// this BLE scan to request Bluetooth authorization and look for a GATT fallback;
+/// it cannot create a Bluetooth Classic RFCOMM socket through public iOS APIs.
 final class BluetoothProbeService: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     static let serviceUUID = CBUUID(string: "8d6e3a52-4c1f-4b7e-9a2d-5f0c7e1b3a90")
 

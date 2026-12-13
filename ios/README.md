@@ -12,7 +12,7 @@ The app requests Local Network access because discovery and control happen over 
 
 ## Bluetooth diagnostics (experimental)
 
-The connection screen provides two diagnostic options. The RFCOMM option explains that iOS does not expose a public API for opening arbitrary Bluetooth Classic RFCOMM sockets; it does not create a connection. The BLE GATT option scans for the SonixLink service UUID and, if found, connects long enough to enumerate its characteristics. The GATT data transport is not implemented, and the current player firmware exposes an RFCOMM profile but no GATT service, so Wi-Fi remains the working connection method.
+The connection screen provides two Bluetooth checks. Tapping the RFCOMM option requests Bluetooth authorization through CoreBluetooth and scans for the SonixLink BLE service, showing the radio, permission, and scan result inline. This is a compatibility check for a possible BLE alternative—not an RFCOMM socket connection: iOS exposes no public API for arbitrary Bluetooth Classic RFCOMM, and the current player firmware exposes RFCOMM but no GATT service. The GATT option scans for the service UUID and, if found, connects long enough to enumerate its characteristics; GATT data transport remains unimplemented. Wi-Fi remains the working connection method. iOS does not require location permission for this Bluetooth scan.
 
 ## GitHub IPA release (no Apple Developer account required to build)
 

@@ -78,6 +78,7 @@ final class SonixLinkModel: ObservableObject {
     func startDiscovery() {
         bluetoothProbe.stop()
         isProbingBluetooth = false
+        bluetoothProbeStatus = nil
         searching = true
         players = []
         discovery.start { [weak self] player in
@@ -92,15 +93,21 @@ final class SonixLinkModel: ObservableObject {
     }
 
     func attemptRFCOMM() {
-        bluetoothProbe.stop()
-        isProbingBluetooth = false
-        bluetoothProbeStatus = nil
-        alertMessage = L10n.string("iOS does not expose a public API for opening arbitrary Bluetooth Classic RFCOMM sockets. No RFCOMM connection was made. This SonixLink service needs a BLE GATT or MFi-compatible transport on iOS.")
+        guard !isProbingBluetooth else { return }
+        bluetoothProbeStatus = L10n.string("Checking Bluetooth access and scanning for the SonixLink BLE service…")
+        isProbingBluetooth = true
+        bluetoothProbe.probe { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isProbingBluetooth = false
+                self.bluetoothProbeStatus = result.rfcommCompatibilityMessage
+            }
+        }
     }
 
     func attemptGATT() {
         guard !isProbingBluetooth else { return }
-        bluetoothProbeStatus = nil
+        bluetoothProbeStatus = L10n.string("Searching for the SonixLink BLE service…")
         isProbingBluetooth = true
         bluetoothProbe.probe { [weak self] result in
             Task { @MainActor [weak self] in
@@ -140,6 +147,7 @@ final class SonixLinkModel: ObservableObject {
         discovery.stop()
         bluetoothProbe.stop()
         isProbingBluetooth = false
+        bluetoothProbeStatus = nil
         searchTimeoutTask?.cancel()
         if client?.host != cleanHost || client?.port != port {
             pollingTask?.cancel()
