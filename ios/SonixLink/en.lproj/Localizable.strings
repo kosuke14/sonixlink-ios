@@ -69,9 +69,8 @@
 "Bluetooth connection attempts (experimental)" = "Bluetooth connection attempts (experimental)";
 "Try Bluetooth Classic (RFCOMM)" = "Try Bluetooth Classic (RFCOMM)";
 "Try Bluetooth LE (GATT)" = "Try Bluetooth LE (GATT)";
-"These are diagnostic attempts, not working Bluetooth transports yet. The current player firmware provides RFCOMM; GATT data transport is not implemented." = "These are diagnostic attempts, not working Bluetooth transports yet. The current player firmware provides RFCOMM; GATT data transport is not implemented.";
+"RFCOMM itself cannot be opened through iOS public APIs. The RFCOMM button requests Bluetooth access and scans for the BLE service; the player firmware exposes RFCOMM only, so Wi-Fi remains the working connection. Location access is not needed." = "RFCOMM itself cannot be opened through iOS public APIs. The RFCOMM button requests Bluetooth access and scans for the BLE service; the player firmware exposes RFCOMM only, so Wi-Fi remains the working connection. Location access is not needed.";
 "Searching for the SonixLink BLE service…" = "Searching for the SonixLink BLE service…";
-"iOS does not expose a public API for opening arbitrary Bluetooth Classic RFCOMM sockets. No RFCOMM connection was made. This SonixLink service needs a BLE GATT or MFi-compatible transport on iOS." = "iOS does not expose a public API for opening arbitrary Bluetooth Classic RFCOMM sockets. No RFCOMM connection was made. This SonixLink service needs a BLE GATT or MFi-compatible transport on iOS.";
 "Allow Bluetooth access in Settings, then try again." = "Allow Bluetooth access in Settings, then try again.";
 "Turn on Bluetooth, then try again." = "Turn on Bluetooth, then try again.";
 "This device does not support Bluetooth LE." = "This device does not support Bluetooth LE.";
@@ -79,3 +78,8 @@
 "No SonixLink BLE GATT service was found. The current player firmware exposes RFCOMM, not GATT." = "No SonixLink BLE GATT service was found. The current player firmware exposes RFCOMM, not GATT.";
 "Found the SonixLink BLE service with %d characteristic(s), but GATT data transport is not implemented yet." = "Found the SonixLink BLE service with %d characteristic(s), but GATT data transport is not implemented yet.";
 "A SonixLink BLE service was found, but the GATT probe could not complete." = "A SonixLink BLE service was found, but the GATT probe could not complete.";
+"Checking Bluetooth access and scanning for the SonixLink BLE service…" = "Checking Bluetooth access and scanning for the SonixLink BLE service…";
+"Checking Bluetooth…" = "Checking Bluetooth…";
+"Bluetooth access was granted and a BLE scan completed, but no SonixLink GATT service was found. This is expected because the player exposes Classic RFCOMM only. iOS cannot open arbitrary RFCOMM sockets through public APIs, so no RFCOMM connection was made. Location permission is not required for this check." = "Bluetooth access was granted and a BLE scan completed, but no SonixLink GATT service was found. This is expected because the player exposes Classic RFCOMM only. iOS cannot open arbitrary RFCOMM sockets through public APIs, so no RFCOMM connection was made. Location permission is not required for this check.";
+"Found a BLE GATT service with %d characteristic(s), but this is not an RFCOMM connection and GATT data transport is not implemented. iOS cannot open the player's RFCOMM socket through public APIs." = "Found a BLE GATT service with %d characteristic(s), but this is not an RFCOMM connection and GATT data transport is not implemented. iOS cannot open the player's RFCOMM socket through public APIs.";
+"A BLE service was found, but the compatibility probe could not complete. iOS cannot open the player's RFCOMM socket through public APIs." = "A BLE service was found, but the compatibility probe could not complete. iOS cannot open the player's RFCOMM socket through public APIs.";

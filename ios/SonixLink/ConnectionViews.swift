@@ -113,31 +113,31 @@ struct DiscoveryView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(model.isProbingBluetooth)
 
                         Button {
                             model.attemptGATT()
                         } label: {
-                            HStack {
-                                if model.isProbingBluetooth { ProgressView().controlSize(.small) }
-                                Label(L10n.string("Try Bluetooth LE (GATT)"), systemImage: "dot.radiowaves.left.and.right")
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            Label(L10n.string("Try Bluetooth LE (GATT)"), systemImage: "dot.radiowaves.left.and.right")
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.bordered)
                         .disabled(model.isProbingBluetooth)
 
                         if model.isProbingBluetooth {
-                            Text(L10n.string("Searching for the SonixLink BLE service…"))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                            HStack(alignment: .top, spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(model.bluetoothProbeStatus ?? L10n.string("Checking Bluetooth…"))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
                         } else if let status = model.bluetoothProbeStatus {
                             Text(status)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
 
-                        Text(L10n.string("These are diagnostic attempts, not working Bluetooth transports yet. The current player firmware provides RFCOMM; GATT data transport is not implemented."))
+                        Text(L10n.string("RFCOMM itself cannot be opened through iOS public APIs. The RFCOMM button requests Bluetooth access and scans for the BLE service; the player firmware exposes RFCOMM only, so Wi-Fi remains the working connection. Location access is not needed."))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
