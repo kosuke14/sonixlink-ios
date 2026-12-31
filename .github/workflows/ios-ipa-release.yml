@@ -132,11 +132,14 @@ jobs:
 
           The RFCOMM option is diagnostic only because iOS does not expose a public API for arbitrary RFCOMM sockets. The BLE GATT option scans and probes the service, but GATT data transport is not implemented; the current player firmware still exposes RFCOMM only. Wi-Fi remains the working connection path.
 
+          The Now Playing audio carrier now stays active during audio-route changes while SonixLink requests the iPhone speaker output, preserving the Lock Screen and Control Center source.
+
           The `1.2i` release label is mapped to the numeric app bundle version `1.2.0`.
           EOF
           fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "$IPA_PATH" --clobber
+            gh release edit "$RELEASE_TAG" --title "SonixLink $IOS_VERSION" --notes-file "$NOTES"
           else
             gh release create "$RELEASE_TAG" "$IPA_PATH" \
               --target "$GITHUB_SHA" \

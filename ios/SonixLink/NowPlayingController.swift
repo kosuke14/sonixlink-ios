@@ -24,7 +24,6 @@ final class NowPlayingController {
     private var volumeChangeTask: Task<Void, Never>?
     private var remotePlaybackIsPlaying = false
     private var hasNowPlayingItem = false
-    private var bluetoothRouteBlocked = false
     private var audioRouteObserver: NSObjectProtocol?
     private var audioInterruptionObserver: NSObjectProtocol?
 
@@ -155,7 +154,6 @@ final class NowPlayingController {
     func clear() {
         hasNowPlayingItem = false
         remotePlaybackIsPlaying = false
-        bluetoothRouteBlocked = false
         stopObservingOutputVolume()
         stopSilentPlayback()
         clearOptimisticPlayback()
@@ -263,20 +261,16 @@ final class NowPlayingController {
         }
     }
 
-    /// Keep the metadata carrier on the iPhone's built-in speaker. The player
-    /// owns the Bluetooth headphone connection; sending even silent A2DP audio
-    /// from the iPhone can make multipoint headphones switch sources and pause it.
-    private func activateAudioSession() -> Bool {
+    /// Keep the Now Playing carrier on the iPhone speaker so it cannot take a
+    /// multipoint headset's Bluetooth route away from the player. Crucially, do
+    /// not suppress the carrier just because Core Audio reports a Bluetooth
+    /// route during a route-change transition: doing so makes Now Playing vanish.
+    private func activateAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        if bluetoothRouteBlocked && Self.hasBluetoothOutput(session.currentRoute) {
-            stopSilentPlayback()
-            return false
-        }
         do {
             if !audioSessionCategorySet {
-                // The app carries no audible local audio. Use a mixable
-                // play-and-record session only to keep Now Playing alive, and
-                // force its output to the iPhone speaker instead of Bluetooth.
+                // This app controls a separate player, so mix with other iPhone
+                // audio and pin its silent metadata carrier to the built-in speaker.
                 try session.setCategory(
                     .playAndRecord,
                     mode: .default,
@@ -289,25 +283,22 @@ final class NowPlayingController {
                 audioSessionActive = true
             }
             startObservingOutputVolume(on: session)
-            try session.overrideOutputAudioPort(.speaker)
-
-            guard !Self.hasBluetoothOutput(session.currentRoute) else {
-                bluetoothRouteBlocked = true
-                NSLog("SonixLink: Bluetooth output remained active; not starting the local Now Playing carrier")
-                stopSilentPlayback()
-                return false
-            }
-            bluetoothRouteBlocked = false
-            return true
         } catch {
             NSLog("SonixLink: AVAudioSession setup failed: %@", String(describing: error))
-            stopSilentPlayback()
-            if Self.hasBluetoothOutput(session.currentRoute) {
-                bluetoothRouteBlocked = true
-            } else {
-                deactivateAudioSession()
-            }
-            return false
+            return
+        }
+
+        do {
+            try session.overrideOutputAudioPort(.speaker)
+        } catch {
+            // Keep the Now Playing audio anchor alive even if a route override
+            // is temporarily rejected; a missing anchor removes SonixLink from
+            // the Lock Screen and Control Center entirely.
+            NSLog("SonixLink: speaker route override failed: %@", String(describing: error))
+        }
+
+        if Self.hasBluetoothOutput(session.currentRoute) {
+            NSLog("SonixLink: Bluetooth output is still reported after requesting speaker routing; keeping the Now Playing carrier active")
         }
     }
 
@@ -343,13 +334,9 @@ final class NowPlayingController {
 
     private func refreshAudioPipeline() {
         guard hasNowPlayingItem else { return }
-        // Attempt to force the carrier onto the built-in speaker even when the
-        // previous route was Bluetooth. If iOS refuses the override and keeps a
-        // Bluetooth route, activateAudioSession() declines to start the carrier.
-        guard activateAudioSession() else {
-            stopSilentPlayback()
-            return
-        }
+        activateAudioSession()
+        // Keep this running after requesting speaker routing. Stopping it when
+        // a Bluetooth route is momentarily reported breaks Now Playing promotion.
         setSilentPlayback(isPlaying: remotePlaybackIsPlaying)
     }
 
