@@ -102,6 +102,48 @@ struct DiscoveryView: View {
                     .padding(16)
                     .adaptiveGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(L10n.string("Bluetooth connection attempts (experimental)"))
+                            .font(.headline)
+
+                        Button {
+                            model.attemptRFCOMM()
+                        } label: {
+                            Label(L10n.string("Try Bluetooth Classic (RFCOMM)"), systemImage: "antenna.radiowaves.left.and.right")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.isProbingBluetooth)
+
+                        Button {
+                            model.attemptGATT()
+                        } label: {
+                            Label(L10n.string("Try Bluetooth LE (GATT)"), systemImage: "dot.radiowaves.left.and.right")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.isProbingBluetooth)
+
+                        if model.isProbingBluetooth {
+                            HStack(alignment: .top, spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(model.bluetoothProbeStatus ?? L10n.string("Checking Bluetooth…"))
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let status = model.bluetoothProbeStatus {
+                            Text(status)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Text(L10n.string("RFCOMM itself cannot be opened through iOS public APIs. The RFCOMM button requests Bluetooth access and scans for the BLE service; the player firmware exposes RFCOMM only, so Wi-Fi remains the working connection. Location access is not needed."))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(16)
+                    .adaptiveGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
                     Text(L10n.string("Local network access is required for automatic discovery and player control."))
                         .font(.footnote)
                         .foregroundStyle(.secondary)

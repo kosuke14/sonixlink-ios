@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -6,9 +7,21 @@ import UIKit
 final class SonixLinkModel: ObservableObject {
     enum Screen { case discovery, sync, library }
 
+    private struct ArtworkRetryState {
+        let attempt: Int
+        let retryAfter: Date
+    }
+
+    private struct ArtworkRequest {
+        let id: UUID
+        let task: Task<UIImage?, Never>
+    }
+
     @Published private(set) var screen: Screen = .discovery
     @Published private(set) var players: [DiscoveredPlayer] = []
     @Published private(set) var searching = true
+    @Published private(set) var isProbingBluetooth = false
+    @Published private(set) var bluetoothProbeStatus: String?
     @Published private(set) var isConnecting = false
     @Published private(set) var isSyncing = false
     @Published private(set) var syncMessage = L10n.string("Checking the player…")
@@ -23,6 +36,7 @@ final class SonixLinkModel: ObservableObject {
     @Published var selectedSection: LibrarySection = .tracks
 
     private let discovery = DiscoveryService()
+    private let bluetoothProbe = BluetoothProbeService()
     private let artworkCache = NSCache<NSString, UIImage>()
     private var client: PlayerClient?
     private var library: LibraryDatabase?
@@ -31,15 +45,18 @@ final class SonixLinkModel: ObservableObject {
     private var searchTimeoutTask: Task<Void, Never>?
     private var currentArtworkTask: Task<Void, Never>?
     private var requestedArtworkKey: String?
-    private var artworkTasks: [String: Task<UIImage?, Never>] = [:]
-    private var missingArtworkKeys = Set<String>()
+    private var currentArtworkGeneration: UInt64 = 0
+    private var currentArtworkIsFallback = false
+    private var artworkTasks: [String: ArtworkRequest] = [:]
+    private var artworkRetryStates: [String: ArtworkRetryState] = [:]
     private var stateRefreshGeneration: UInt64 = 0
 
     init() {
         if let savedAccent = UserDefaults.standard.string(forKey: "sonixlink.accent"), savedAccent.count == 7 {
             accentHex = savedAccent
         }
-        artworkCache.countLimit = 48
+        artworkCache.countLimit = 32
+        artworkCache.totalCostLimit = 48 * 1024 * 1024
         NowPlayingController.shared.attach(self)
         startDiscovery()
         Task { [weak self] in
@@ -59,6 +76,9 @@ final class SonixLinkModel: ObservableObject {
     var canReturnToLibrary: Bool { library != nil }
 
     func startDiscovery() {
+        bluetoothProbe.stop()
+        isProbingBluetooth = false
+        bluetoothProbeStatus = nil
         searching = true
         players = []
         discovery.start { [weak self] player in
@@ -69,6 +89,32 @@ final class SonixLinkModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled else { return }
             self?.searching = false
+        }
+    }
+
+    func attemptRFCOMM() {
+        guard !isProbingBluetooth else { return }
+        bluetoothProbeStatus = L10n.string("Checking Bluetooth access and scanning for the SonixLink BLE service…")
+        isProbingBluetooth = true
+        bluetoothProbe.probe { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isProbingBluetooth = false
+                self.bluetoothProbeStatus = result.rfcommCompatibilityMessage
+            }
+        }
+    }
+
+    func attemptGATT() {
+        guard !isProbingBluetooth else { return }
+        bluetoothProbeStatus = L10n.string("Searching for the SonixLink BLE service…")
+        isProbingBluetooth = true
+        bluetoothProbe.probe { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isProbingBluetooth = false
+                self.bluetoothProbeStatus = result.message
+            }
         }
     }
 
@@ -99,6 +145,9 @@ final class SonixLinkModel: ObservableObject {
         }
 
         discovery.stop()
+        bluetoothProbe.stop()
+        isProbingBluetooth = false
+        bluetoothProbeStatus = nil
         searchTimeoutTask?.cancel()
         if client?.host != cleanHost || client?.port != port {
             pollingTask?.cancel()
@@ -469,54 +518,147 @@ final class SonixLinkModel: ObservableObject {
             resetCurrentArtwork()
             return
         }
-        let key = Self.artworkCacheKey(host: "\(client.host):\(client.port)", path: latest.path)
-        guard requestedArtworkKey != key else { return }
 
-        currentArtworkTask?.cancel()
-        requestedArtworkKey = key
-        currentArtworkImage = nil
+        let key = Self.artworkCacheKey(host: "\(client.host):\(client.port)", path: latest.path)
+        if requestedArtworkKey != key {
+            currentArtworkTask?.cancel()
+            currentArtworkTask = nil
+            currentArtworkGeneration &+= 1
+            requestedArtworkKey = key
+            currentArtworkImage = artworkCache.object(forKey: key as NSString)
+            currentArtworkIsFallback = false
+        }
+
+        let needsFullArtwork = currentArtworkImage == nil || currentArtworkIsFallback
+        guard needsFullArtwork, currentArtworkTask == nil, canRetryArtwork(for: key) else { return }
+
+        currentArtworkGeneration &+= 1
+        let generation = currentArtworkGeneration
+        let path = latest.path
         currentArtworkTask = Task { [weak self] in
             guard let self else { return }
-            let image = await self.loadArtwork(path: latest.path, using: client)
+
+            if self.currentArtworkImage == nil,
+               let fallback = await self.cachedThumbnailArtwork(path: path) {
+                guard !Task.isCancelled,
+                      self.currentArtworkGeneration == generation,
+                      self.requestedArtworkKey == key,
+                      self.state.path == path,
+                      self.client?.host == client.host,
+                      self.client?.port == client.port else { return }
+                self.currentArtworkImage = fallback
+                self.currentArtworkIsFallback = true
+                NowPlayingController.shared.update(state: self.state, artwork: fallback)
+            }
+
+            let image = await self.loadArtwork(path: path, using: client)
             guard !Task.isCancelled,
-                  self.state.path == latest.path,
+                  self.currentArtworkGeneration == generation,
+                  self.requestedArtworkKey == key,
+                  self.state.path == path,
                   self.client?.host == client.host,
                   self.client?.port == client.port else { return }
-            self.currentArtworkImage = image
-            NowPlayingController.shared.update(state: self.state, artwork: image)
+
+            if let image {
+                self.currentArtworkImage = image
+                self.currentArtworkIsFallback = false
+            }
+            self.currentArtworkTask = nil
+            NowPlayingController.shared.update(state: self.state, artwork: self.currentArtworkImage)
         }
     }
 
+    private func cachedThumbnailArtwork(path: String) async -> UIImage? {
+        guard let library, let thumbnails else { return nil }
+        let rows = await library.tracksByPaths([path])
+        guard let row = rows[path] else { return nil }
+        return await thumbnails.thumbnail(for: row)
+    }
+
     private func resetCurrentArtwork() {
+        currentArtworkGeneration &+= 1
         currentArtworkTask?.cancel()
         currentArtworkTask = nil
         requestedArtworkKey = nil
         currentArtworkImage = nil
+        currentArtworkIsFallback = false
     }
 
     private func loadArtwork(path: String, using client: PlayerClient) async -> UIImage? {
         guard !path.isEmpty else { return nil }
         let key = Self.artworkCacheKey(host: "\(client.host):\(client.port)", path: path)
         if let image = artworkCache.object(forKey: key as NSString) { return image }
-        guard !missingArtworkKeys.contains(key) else { return nil }
-        if let inFlight = artworkTasks[key] { return await inFlight.value }
+        if let inFlight = artworkTasks[key] { return await inFlight.task.value }
+        guard canRetryArtwork(for: key) else { return nil }
 
+        let requestID = UUID()
         let task = Task<UIImage?, Never> { [weak self] in
-            guard let self else { return nil }
-            guard let data = await client.artwork(path: path), let image = UIImage(data: data) else {
-                if self.missingArtworkKeys.count >= 2_000 {
-                    self.missingArtworkKeys.removeAll(keepingCapacity: true)
-                }
-                self.missingArtworkKeys.insert(key)
+            guard let self, let data = await client.artwork(path: path) else { return nil }
+            return Self.downsampleArtwork(data)
+        }
+        artworkTasks[key] = ArtworkRequest(id: requestID, task: task)
+        let image = await task.value
+        guard artworkTasks[key]?.id == requestID else { return image }
+        artworkTasks[key] = nil
+
+        if let image {
+            artworkRetryStates[key] = nil
+            artworkCache.setObject(image, forKey: key as NSString, cost: Self.artworkCost(image))
+        } else {
+            recordArtworkFailure(for: key)
+        }
+        return image
+    }
+
+    private func canRetryArtwork(for key: String) -> Bool {
+        guard let failure = artworkRetryStates[key] else { return true }
+        return failure.retryAfter <= Date()
+    }
+
+    private func recordArtworkFailure(for key: String) {
+        let attempt = min((artworkRetryStates[key]?.attempt ?? 0) + 1, 7)
+        let delay = min(5 * pow(2, Double(attempt - 1)), 60)
+        artworkRetryStates[key] = ArtworkRetryState(
+            attempt: attempt,
+            retryAfter: Date().addingTimeInterval(delay)
+        )
+
+        guard artworkRetryStates.count > 2_000 else { return }
+        let now = Date()
+        for staleKey in Array(artworkRetryStates.keys) {
+            if (artworkRetryStates[staleKey]?.retryAfter ?? .distantFuture) <= now {
+                artworkRetryStates[staleKey] = nil
+            }
+        }
+        if artworkRetryStates.count > 2_000 {
+            let overflow = artworkRetryStates.count - 2_000
+            for key in Array(artworkRetryStates.keys.prefix(overflow)) {
+                artworkRetryStates[key] = nil
+            }
+        }
+    }
+
+    private static func downsampleArtwork(_ data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1_200,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return autoreleasepool {
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
                 return nil
             }
-            self.artworkCache.setObject(image, forKey: key as NSString)
-            return image
+            return UIImage(cgImage: image)
         }
-        artworkTasks[key] = task
-        let image = await task.value
-        artworkTasks[key] = nil
-        return image
+    }
+
+    private static func artworkCost(_ image: UIImage) -> Int {
+        if let cgImage = image.cgImage { return cgImage.bytesPerRow * cgImage.height }
+        let width = Int(image.size.width * image.scale)
+        let height = Int(image.size.height * image.scale)
+        return max(1, width * height * 4)
     }
 
     private static func artworkCacheKey(host: String, path: String) -> String {

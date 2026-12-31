@@ -1,2 +1,3 @@
 "CFBundleDisplayName" = "SonixLink";
+"NSBluetoothAlwaysUsageDescription" = "SonixLinkはBluetoothのアクセス許可を確認し、iOSで利用可能なBLE GATTサービスを検索します。iOSの公開APIでは任意のBluetooth Classic RFCOMMソケットに接続できません。";
 "NSLocalNetworkUsageDescription" = "SonixLinkはローカルWi-Fiネットワーク上のHiByプレーヤーを検出して操作します。";

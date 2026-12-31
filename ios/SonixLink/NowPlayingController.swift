@@ -10,10 +10,25 @@ final class NowPlayingController {
     private weak var model: SonixLinkModel?
     private let commands = MPRemoteCommandCenter.shared()
     private var audioSessionActive = false
+    private var audioSessionCategorySet = false
     private var remoteControlEventsActive = false
     private var silentAudioPlayer: AVAudioPlayer?
     private var optimisticPlaybackState: Bool?
     private var optimisticPlaybackDeadline: Date?
+    private var outputVolumeObservation: NSKeyValueObservation?
+    private var routeChangeObserver: NSObjectProtocol?
+    private var lastOutputVolume: Float?
+    private var lastOutputRouteIdentifier: String?
+    private var pendingPlayerVolume: Int?
+    private var requestedPlayerVolume: (value: Int, expiresAt: Date)?
+    private var volumeChangeTask: Task<Void, Never>?
+    private var remotePlaybackIsPlaying = false
+    private var hasNowPlayingItem = false
+    private var audioRouteObserver: NSObjectProtocol?
+    private var audioInterruptionObserver: NSObjectProtocol?
+
+    private static let volumeChangeDebounceNanoseconds: UInt64 = 100_000_000
+    private static let requestedVolumeLifetime: TimeInterval = 2
 
     private init() {
         addCommandHandler(commands.playCommand) { $0.play() }
@@ -32,6 +47,25 @@ final class NowPlayingController {
             return .success
         }
         setCommandsEnabled(false, canSeek: false)
+
+        audioRouteObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.audioRouteDidChange()
+            }
+        }
+        audioInterruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor [weak self] in
+                self?.audioSessionWasInterrupted(notification)
+            }
+        }
     }
 
     func attach(_ model: SonixLinkModel) {
@@ -41,6 +75,7 @@ final class NowPlayingController {
     func setOptimisticPlayback(isPlaying: Bool) {
         optimisticPlaybackState = isPlaying
         optimisticPlaybackDeadline = Date().addingTimeInterval(10)
+        remotePlaybackIsPlaying = isPlaying
 
         let center = MPNowPlayingInfoCenter.default()
         if var info = center.nowPlayingInfo {
@@ -50,7 +85,7 @@ final class NowPlayingController {
         if #available(iOS 13.0, *) {
             center.playbackState = isPlaying ? .playing : .paused
         }
-        setSilentPlayback(isPlaying: isPlaying)
+        refreshAudioPipeline()
     }
 
     func clearOptimisticPlayback() {
@@ -80,10 +115,14 @@ final class NowPlayingController {
             clear()
             return
         }
+        if let requestedPlayerVolume,
+           requestedPlayerVolume.value == state.volume || requestedPlayerVolume.expiresAt <= Date() {
+            self.requestedPlayerVolume = nil
+        }
 
         let isPlaying = playbackStateForDisplay(remoteState: state.isPlaying)
-        activateAudioSession()
-        setSilentPlayback(isPlaying: isPlaying)
+        hasNowPlayingItem = true
+        remotePlaybackIsPlaying = isPlaying
         let title = state.title.isEmpty
             ? URL(fileURLWithPath: state.path).lastPathComponent
             : state.title
@@ -108,11 +147,15 @@ final class NowPlayingController {
             center.playbackState = isPlaying ? .playing : .paused
         }
         setCommandsEnabled(true, canSeek: state.duration > 0)
+        beginReceivingRemoteControlEvents()
+        refreshAudioPipeline()
     }
 
     func clear() {
-        silentAudioPlayer?.stop()
-        silentAudioPlayer = nil
+        hasNowPlayingItem = false
+        remotePlaybackIsPlaying = false
+        stopObservingOutputVolume()
+        stopSilentPlayback()
         clearOptimisticPlayback()
         let center = MPNowPlayingInfoCenter.default()
         center.nowPlayingInfo = nil
@@ -125,33 +168,143 @@ final class NowPlayingController {
         deactivateAudioSession()
     }
 
-    private var audioSessionCategorySet = false
+    /// iOS does not expose raw hardware-volume key events. Observe the public
+    /// output-volume property and mirror each change to the remote player while
+    /// SonixLink owns the playback session (including Bluetooth output routes).
+    private func startObservingOutputVolume(on session: AVAudioSession) {
+        guard outputVolumeObservation == nil else { return }
+        lastOutputVolume = session.outputVolume
+        lastOutputRouteIdentifier = outputRouteIdentifier(for: session)
+        outputVolumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] session, change in
+            let volume = change.newValue ?? session.outputVolume
+            Task { @MainActor [weak self] in
+                self?.handleOutputVolumeChange(volume)
+            }
+        }
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.resetOutputVolumeBaseline()
+            }
+        }
+    }
 
+    private func stopObservingOutputVolume() {
+        outputVolumeObservation?.invalidate()
+        outputVolumeObservation = nil
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+            self.routeChangeObserver = nil
+        }
+        lastOutputVolume = nil
+        lastOutputRouteIdentifier = nil
+        pendingPlayerVolume = nil
+        requestedPlayerVolume = nil
+        volumeChangeTask?.cancel()
+        volumeChangeTask = nil
+    }
+
+    private func resetOutputVolumeBaseline() {
+        let session = AVAudioSession.sharedInstance()
+        lastOutputVolume = session.outputVolume
+        lastOutputRouteIdentifier = outputRouteIdentifier(for: session)
+    }
+
+    private func handleOutputVolumeChange(_ volume: Float) {
+        let session = AVAudioSession.sharedInstance()
+        let route = outputRouteIdentifier(for: session)
+        guard route == lastOutputRouteIdentifier else {
+            lastOutputRouteIdentifier = route
+            lastOutputVolume = volume
+            return
+        }
+
+        let previousVolume = lastOutputVolume
+        lastOutputVolume = volume
+        guard let previousVolume, abs(volume - previousVolume) > 0.001 else { return }
+        queuePlayerVolumeChange(by: volume > previousVolume ? 1 : -1)
+    }
+
+    private func outputRouteIdentifier(for session: AVAudioSession) -> String {
+        session.currentRoute.outputs
+            .map { "\($0.portType.rawValue):\($0.uid)" }
+            .sorted()
+            .joined(separator: "|")
+    }
+
+    private func queuePlayerVolumeChange(by step: Int) {
+        guard let model else { return }
+        let now = Date()
+        if let requestedPlayerVolume, requestedPlayerVolume.expiresAt <= now {
+            self.requestedPlayerVolume = nil
+        }
+        let baseVolume = pendingPlayerVolume
+            ?? requestedPlayerVolume?.value
+            ?? model.state.volume
+        let targetVolume = min(100, max(0, baseVolume + step))
+        guard targetVolume != baseVolume else { return }
+
+        pendingPlayerVolume = targetVolume
+        volumeChangeTask?.cancel()
+        volumeChangeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.volumeChangeDebounceNanoseconds)
+            guard let self, !Task.isCancelled, let target = self.pendingPlayerVolume else { return }
+            self.pendingPlayerVolume = nil
+            self.requestedPlayerVolume = (
+                value: target,
+                expiresAt: Date().addingTimeInterval(Self.requestedVolumeLifetime)
+            )
+            self.model?.setVolume(target)
+        }
+    }
+
+    /// Keep the Now Playing carrier on the iPhone speaker so it cannot take a
+    /// multipoint headset's Bluetooth route away from the player. Crucially, do
+    /// not suppress the carrier just because Core Audio reports a Bluetooth
+    /// route during a route-change transition: doing so makes Now Playing vanish.
     private func activateAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
             if !audioSessionCategorySet {
-                // Claim the primary playback session so iOS associates the remote track
-                // with SonixLink instead of treating this as metadata-only control software.
-                try session.setCategory(.playback, mode: .default, options: [])
+                // This app controls a separate player, so mix with other iPhone
+                // audio and pin its silent metadata carrier to the built-in speaker.
+                try session.setCategory(
+                    .playAndRecord,
+                    mode: .default,
+                    options: [.defaultToSpeaker, .mixWithOthers]
+                )
                 audioSessionCategorySet = true
             }
             if !audioSessionActive {
                 try session.setActive(true)
                 audioSessionActive = true
             }
-            if !remoteControlEventsActive {
-                UIApplication.shared.beginReceivingRemoteControlEvents()
-                remoteControlEventsActive = true
-            }
+            startObservingOutputVolume(on: session)
         } catch {
             NSLog("SonixLink: AVAudioSession setup failed: %@", String(describing: error))
+            return
+        }
+
+        do {
+            try session.overrideOutputAudioPort(.speaker)
+        } catch {
+            // Keep the Now Playing audio anchor alive even if a route override
+            // is temporarily rejected; a missing anchor removes SonixLink from
+            // the Lock Screen and Control Center entirely.
+            NSLog("SonixLink: speaker route override failed: %@", String(describing: error))
+        }
+
+        if Self.hasBluetoothOutput(session.currentRoute) {
+            NSLog("SonixLink: Bluetooth output is still reported after requesting speaker routing; keeping the Now Playing carrier active")
         }
     }
 
     /// iOS only promotes an app to the system Now Playing source while its audio
-    /// pipeline is running. SonixLink controls a separate player and has no local
-    /// audio stream, so keep a loop of PCM silence running while that player plays.
+    /// pipeline is running. SonixLink controls a separate player, so keep a loop
+    /// of PCM silence on the built-in speaker while the remote player is playing.
     private func setSilentPlayback(isPlaying: Bool) {
         guard isPlaying else {
             silentAudioPlayer?.pause()
@@ -177,6 +330,56 @@ final class NowPlayingController {
         } catch {
             NSLog("SonixLink: silent audio anchor setup failed: %@", String(describing: error))
         }
+    }
+
+    private func refreshAudioPipeline() {
+        guard hasNowPlayingItem else { return }
+        activateAudioSession()
+        // Keep this running after requesting speaker routing. Stopping it when
+        // a Bluetooth route is momentarily reported breaks Now Playing promotion.
+        setSilentPlayback(isPlaying: remotePlaybackIsPlaying)
+    }
+
+    private func audioRouteDidChange() {
+        guard hasNowPlayingItem else { return }
+        refreshAudioPipeline()
+    }
+
+    private func audioSessionWasInterrupted(_ notification: Notification) {
+        guard hasNowPlayingItem else { return }
+        guard
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            let type = AVAudioSession.InterruptionType(rawValue: rawType)
+        else { return }
+
+        switch type {
+        case .began:
+            audioSessionActive = false
+            stopSilentPlayback()
+        case .ended:
+            refreshAudioPipeline()
+        @unknown default:
+            break
+        }
+    }
+
+    private func beginReceivingRemoteControlEvents() {
+        guard !remoteControlEventsActive else { return }
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        remoteControlEventsActive = true
+    }
+
+    private static func hasBluetoothOutput(_ route: AVAudioSessionRouteDescription) -> Bool {
+        route.outputs.contains { output in
+            output.portType == .bluetoothA2DP ||
+                output.portType == .bluetoothHFP ||
+                output.portType == .bluetoothLE
+        }
+    }
+
+    private func stopSilentPlayback() {
+        silentAudioPlayer?.stop()
+        silentAudioPlayer = nil
     }
 
     private static let silentAudioData: Data = {
